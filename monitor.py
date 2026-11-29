@@ -1,5 +1,6 @@
 """monitor.py - optional 'heartbeat': tells healthchecks.io the robot finished (or failed).
-If no ping arrives on time, healthchecks.io emails YOU. Uses only the standard library."""
+If no ping arrives on time, healthchecks.io emails YOU. Uses only the standard library.
+"""
 
 import urllib.request
 

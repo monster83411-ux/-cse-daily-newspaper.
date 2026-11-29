@@ -6,16 +6,24 @@ import json
 import os
 import re
 import time
-from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
+from urllib.parse import urlparse
 
 import feedparser
 import requests
 
 import config
+import images
+import web
 
 UTC = dt.timezone.utc
-HEADERS = {"User-Agent": "CSE-Daily-Newspaper/1.0 (student project)"}
+HEADERS = {"User-Agent": "CSE-Daily-Newspaper/2.0 (student project)"}
+# Pages that are only a login wall, a social post or a video: reading them gives no article text.
+NO_READ_HOSTS = (
+    "news.ycombinator.com", "github.com", "instagram.com", "facebook.com", "tiktok.com",
+    "x.com", "twitter.com", "linkedin.com", "pinterest.com", "youtube.com", "youtu.be", "t.me",
+)  # fmt: skip
 HN = "https://hacker-news.firebaseio.com/v0"
 SEEN_FILE = "seen.json"
 
@@ -47,7 +55,17 @@ def clean_text(s, limit=400):
     return s
 
 
-def make_item(section, title, summary, link, source, published, score=0):
+def make_item(
+    section,
+    title,
+    summary,
+    link,
+    source,
+    published,
+    score=0,
+    image_url="",
+    image_alt="",
+):
     return {
         "section": section,
         "title": clean_text(title, 200),
@@ -56,6 +74,8 @@ def make_item(section, title, summary, link, source, published, score=0):
         "source": source,
         "published": published,
         "score": score,
+        "image_url": image_url or "",
+        "image_alt": image_alt or "",
     }
 
 
@@ -96,9 +116,9 @@ def fetch_gnews(section, url, label, hours):
 
 
 def fetch_hn(section, url, label, hours, kind="top"):
-    ids = http_get(f"{HN}/{'topstories' if kind == 'top' else 'jobstories'}.json").json()[
-        :25
-    ]
+    ids = http_get(
+        f"{HN}/{'topstories' if kind == 'top' else 'jobstories'}.json"
+    ).json()[:25]
     cutoff = dt.datetime.now(UTC) - dt.timedelta(hours=hours)
     items = []
     for i in ids:
@@ -162,13 +182,17 @@ def fetch_devto(section, url, label, hours):
                 label,
                 published,
                 a.get("public_reactions_count", 0),
+                a.get("cover_image") or "",
             )
         )
     return items[: config.PER_SOURCE_CAP]
 
 
 def fetch_github(section, url, label, hours):
-    """GitHub has no official 'trending' list, so we ask: which NEW repos got most stars this week?"""
+    """GitHub has no official 'trending' list, so we ask: which NEW repos got most stars this week?
+    We return ALL of them (not only the first 8): the same top repos stay on top for days, and
+    pick_items() must be able to skip the ones already printed and reach the new ones.
+    """
     since = (dt.datetime.now(UTC) - dt.timedelta(days=7)).strftime("%Y-%m-%d")
     headers = {"Accept": "application/vnd.github+json"}
     if config.GITHUB_TOKEN:
@@ -180,7 +204,7 @@ def fetch_github(section, url, label, hours):
             "q": f"created:>{since} stars:>20",
             "sort": "stars",
             "order": "desc",
-            "per_page": 15,
+            "per_page": 30,
         },
     )
     items = []
@@ -190,6 +214,14 @@ def fetch_github(section, url, label, hours):
             f"Main language: {repo.get('language') or 'not stated'}. "
             f"Stars so far: {repo.get('stargazers_count', 0)}."
         )
+        topics = [t for t in (repo.get("topics") or []) if isinstance(t, str)][:6]
+        if topics:
+            text += f" Topics: {', '.join(topics)}."
+        spdx = (repo.get("license") or {}).get("spdx_id")
+        if spdx and spdx != "NOASSERTION":
+            text += f" Licence: {spdx}."
+        if repo.get("forks_count"):
+            text += f" Forks: {repo['forks_count']}."
         published = dt.datetime.fromisoformat(repo["created_at"].replace("Z", "+00:00"))
         items.append(
             make_item(
@@ -202,7 +234,7 @@ def fetch_github(section, url, label, hours):
                 repo.get("stargazers_count", 0),
             )
         )
-    return items[: config.PER_SOURCE_CAP]
+    return items
 
 
 FETCHERS = {
@@ -229,41 +261,137 @@ def collect_all():
             Exception
         ) as e:  # noqa: BLE001 - we really do want to catch everything here
             failed += 1
-            print(f"  FAILED {label:<18} {section:<30} {type(e).__name__}: {str(e)[:80]}")
+            print(
+                f"  FAILED {label:<18} {section:<30} {type(e).__name__}: {str(e)[:80]}"
+            )
     return by_section, worked, failed
 
 
-# ---------- real article text (so the AI has facts, not just a headline) ----------
-def enrich_items(picked, limit=None):
-    """For short items, download the article and keep its first ~700 characters.
-    Skips Google News links (they are redirect pages) and never stops the run if a page fails.
-    """
+# ---------- real article text + picture address (so the AI has facts, not just a headline) ----------
+def _host_of(link):
+    return urlparse(link).netloc.lower().split(":")[0]
+
+
+def _readable(item):
+    host = _host_of(item["link"])
+    if not host or host == "news.google.com":
+        return False
+    return not any(host == h or host.endswith("." + h) for h in NO_READ_HOSTS)
+
+
+def resolve_google_links(items):
+    """Google News links are redirect pages. Ask the googlenewsdecoder library for the real article
+    address and replace the link. Polite (1 s apart), in groups of 10, and it stops early if Google
+    refuses (HTTP 429). Returns how many links were resolved. Never raises."""
+    targets = [it for it in items if _host_of(it["link"]) == "news.google.com"][
+        : config.GNEWS_MAX
+    ]
+    if not targets:
+        return 0
+    try:
+        from googlenewsdecoder import gnewsdecoder
+    except ImportError:
+        print("  (googlenewsdecoder not installed - Google News stories stay short)")
+        return 0
+    done = 0
+    for start in range(0, len(targets), 10):
+        group = targets[start : start + 10]
+        try:
+            results = gnewsdecoder(
+                [it["link"] for it in group], interval=config.GNEWS_INTERVAL, timeout=10
+            )
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - a Google change must never stop the paper
+            print(
+                f"  Google News decoder failed ({type(e).__name__}); stories stay short"
+            )
+            break
+        if isinstance(results, dict):
+            results = [results]
+        got = 0
+        for it, res in zip(group, results):
+            url = (
+                res.get("decoded_url")
+                if isinstance(res, dict) and res.get("success")
+                else ""
+            )
+            if (
+                url
+                and url.startswith(("http://", "https://"))
+                and _host_of(url) != "news.google.com"
+            ):
+                it["link"] = url
+                got += 1
+        done += got
+        if got == 0:  # Google is refusing: do not keep knocking
+            print(
+                "  Google News decoder got nothing for a group - stopping (maybe HTTP 429)"
+            )
+            break
+    return done
+
+
+def read_page(item):
+    """Download one article. Returns (article_text, picture_address, picture_caption) or None. Never raises."""
+    if not _readable(item):
+        return None
+    try:
+        page = web.safe_get(
+            item["link"],
+            timeout=config.PAGE_TIMEOUT,
+            max_bytes=config.PAGE_MAX_BYTES,
+            headers={"Accept": "text/html,application/xhtml+xml"},
+        )
+    except Exception:  # noqa: BLE001 - a broken page must never stop the paper
+        return None
+    if page.content_type and "html" not in page.content_type:
+        return None
+    text = None
     try:
         import trafilatura
-    except ImportError:
-        print("  (trafilatura not installed - skipping article text)")
-        return 0
+
+        text = trafilatura.extract(
+            page.content, url=page.url, include_comments=False, include_tables=False
+        )
+    except (
+        Exception
+    ):  # noqa: BLE001 - library missing or page unreadable: keep the short text
+        text = None
+    image = alt = None
+    if config.ENABLE_IMAGES:
+        image = images.image_url_from_html(page.text, page.url)
+        alt = images.image_alt_from_html(page.text) if image else ""
+    return text, image, alt
+
+
+def enrich_items(picked, limit=None):
+    """For the chosen items: (1) find the real article behind Google News links, (2) download each
+    article (8 at the same time), keep up to ENRICH_CHARS characters of its text, and (3) note the
+    article's own picture address. Returns how many items got more text. Never stops the run.
+    """
     limit = config.MAX_ENRICH if limit is None else limit
+    items = [it for group in picked.values() for it in group][:limit]
+    if config.RESOLVE_GOOGLE_NEWS:
+        print(f"  resolved {resolve_google_links(items)} Google News links")
+    todo = [it for it in items if _readable(it)]
+    with ThreadPoolExecutor(max_workers=config.FETCH_WORKERS) as pool:
+        results = list(pool.map(read_page, todo))
     done = 0
-    for items in picked.values():
-        for it in items:
-            if done >= limit:
-                return done
-            host = urlparse(it["link"]).netloc
-            if (
-                len(it["summary"]) >= 200
-                or not host
-                or "news.google.com" in host
-                or host in ("news.ycombinator.com", "github.com")
-            ):
-                continue
-            try:
-                text = trafilatura.extract(http_get(it["link"], tries=1, timeout=12).text)
-            except Exception:  # noqa: BLE001 - a broken page must never stop the paper
-                continue
-            if text and len(text) > 200:
-                it["summary"] = clean_text(text, 700)
-                done += 1
+    for it, res in zip(todo, results):
+        if not res:
+            continue
+        text, image, alt = res
+        if (
+            text
+            and len(text) >= config.ENRICH_MIN_CHARS
+            and len(text) > len(it["summary"]) + 80
+        ):
+            it["summary"] = clean_text(text, config.ENRICH_CHARS)
+            done += 1
+        if image and not it.get("image_url"):
+            it["image_url"] = image
+            it["image_alt"] = alt or ""
     return done
 
 
@@ -303,6 +431,10 @@ def pick_items(items, section, seen_titles):
     kept, kept_keys = [], []
     for it in items:
         key = norm(it["title"])
+        if (
+            it["source"].strip().lower() in config.BAD_SOURCES
+        ):  # a social post is not news
+            continue
         if not key or any(is_similar(key, k) for k in kept_keys + seen_titles):
             continue
         kept.append(it)
@@ -314,51 +446,155 @@ def pick_items(items, section, seen_titles):
 def demo_items():
     now = dt.datetime.now(UTC)
 
-    def d(section, title, text, source="Demo Source"):
-        return make_item(
-            section, "DEMO: " + title, text, "https://example.com/demo", source, now, 50
+    def d(section, title, text, source="Demo Source", image="", alt=""):
+        it = make_item(
+            section,
+            "DEMO: " + title,
+            text,
+            "https://example.com/demo",
+            source,
+            now,
+            50,
+            image,
+            alt,
         )
+        it["summary"] = clean_text(
+            text, config.ENRICH_CHARS
+        )  # demo texts are longer than a feed summary
+        return it
 
+    editor_text = (
+        "Acme Corp released a new code editor called AcmeCode. It is free for students. "
+        "It supports 12 languages and runs inside the browser. The company says the editor "
+        "starts in two seconds on a normal laptop. Teachers can share a class folder with "
+        "all students. The first version works with Python, Java and C. Acme Corp also "
+        "published a short guide for beginners. The guide explains how to write a first program "
+        "and how to fix common mistakes. The company will add more languages later. "
+        "In a test, 85% of new users finished a first program on day one. "
+        "Students can sign in with a college e-mail address. The editor saves every change "
+        "automatically, so work is not lost when a laptop shuts down. Acme Corp says it built the "
+        "editor after talking to teachers who wanted a simple tool for large classes. "
+        "Some teachers said that installing software on every computer takes too much time. "
+        "A browser editor needs no installation. The company also said that all code stays "
+        "private to the student and the class teacher. Early users praised the quick start. "
+        "Some users asked for a dark theme and for more languages. Acme Corp said it will "
+        "read all feedback before it plans the next version."
+    )
+    layoff_text = (
+        "Example Tech said it will lay off 500 workers to focus on AI projects. The company "
+        "will move money from older products to new AI tools. Managers told staff about the "
+        "plan in an e-mail. Workers who leave will get help to find new jobs. The company says it "
+        "will keep hiring engineers for the new AI teams. Example Tech said the changes follow a "
+        "review of all its products. Older products with few users will be closed. Staff who work "
+        "on those products can apply for new roles inside the company. The company also said that "
+        "it will pay for training courses in machine learning for workers who stay. Analysts say "
+        "that many large firms are making similar changes this year."
+    )
+    cloud_text = (
+        "Students can get 6 months of free cloud credits with a college email. The offer covers "
+        "virtual machines, storage and a small database. Students must renew the offer every "
+        "month. The provider says the offer is only for students at partner colleges. Credits "
+        "cannot be used for crypto mining. The provider will publish the list of partner colleges "
+        "on its website. Students who finish a short course can earn extra credits. The provider "
+        "says the credits are meant for class projects and learning, not for running a business. "
+        "Teachers can ask for a class account that lets them see how much each student has used."
+    )
+    chip_text = (
+        "A university team built a chip that is 3 times faster than older designs. The team used "
+        "a new way to move data inside the chip. The chip is still a lab prototype. The team says "
+        "it must now test the design with real programs. The work was shared as a research paper. "
+        "The team says power use fell by 40%. "
+        "The team explained that most time in a normal chip is lost while data moves between the "
+        "memory and the processor. Their design keeps the data closer to the processor. "
+        "Other researchers said the idea is promising but that results from a lab do not always "
+        "carry over to products. The team plans to share its design files so that others can check "
+        "the work. A chip maker has not yet said whether it will use the idea."
+    )
     return {
         "Companies & Products": [
             d(
                 "Companies & Products",
                 "Acme launches a free code editor",
-                "Acme Corp released a new code editor. It is free for students. It supports 12 languages.",
+                editor_text,
+                "Demo News",
+                "demo://Acme editor",
+                "A laptop showing the AcmeCode editor in a web browser, used in a classroom.",
             ),
             d(
                 "Companies & Products",
-                "Café Labs & Co. ships <beta> tool \U0001f680 नमस्ते",
-                "This line has an ampersand, angle brackets, an emoji and Hindi text to test the PDF.",
+                "Caf\u00e9 Labs & Co. ships <beta> tool \U0001f680 \u0928\u092e\u0938\u094d\u0924\u0947",
+                "This line has an ampersand, angle brackets, an emoji and Hindi text to test the PDF. "
+                "It also has a price in rupees: \u20b9499 per month. The tool is in beta and has no picture. "
+                "The makers say the beta is free until the end of the test. Users can report problems "
+                "inside the tool. The company has not said when the final version will arrive.",
+            ),
+            d(
+                "Companies & Products",
+                "GitHub adds a new dashboard for teams",
+                "GitHub released a new dashboard. Teams can see all open pull requests in one place. "
+                "The dashboard works with iPhone and Android phones. OpenAI models are not used. "
+                "Team leaders can filter the list by person or by project. The dashboard is free for "
+                "public projects and part of the paid plan for private projects.",
+            ),
+            d(
+                "Companies & Products",
+                "Small tool gets a new logo",
+                "A small tool changed its logo.",
+                "Demo Wire",
             ),
         ],
         "Layoffs & Industry Moves": [
             d(
                 "Layoffs & Industry Moves",
                 "Example Tech cuts 500 jobs",
-                "Example Tech said it will lay off 500 workers to focus on AI projects.",
-            )
+                layoff_text,
+                "Demo Wire",
+                "demo://Example Tech",
+                "Office desks at a technology company after a day of meetings.",
+            ),
+            d(
+                "Layoffs & Industry Moves",
+                "Small firm pauses hiring",
+                "A small firm paused hiring for one quarter.",
+                "Demo Wire",
+            ),
         ],
         "Jobs & Internships": [
             d(
                 "Jobs & Internships",
                 "Sample Inc hires summer interns",
                 "Sample Inc is hiring 20 software interns. Skills: Python, SQL. Apply by 30 December.",
-            )
+            ),
+            d(
+                "Jobs & Internships",
+                "Startup opens frontend role",
+                "A startup is hiring a frontend developer. Open the link for details.",
+            ),
+            d(
+                "Jobs & Internships",
+                "Cloud team needs interns",
+                "A cloud team is looking for interns. Open the link for details.",
+            ),
         ],
         "Free Tools & Student Offers": [
             d(
                 "Free Tools & Student Offers",
                 "Cloud provider gives 6 months free to students",
-                "Students can get 6 months of free cloud credits with a college email.",
-            )
+                cloud_text,
+                "Demo Cloud Blog",
+                "demo://Cloud credits",
+                "A student working on a laptop with a cloud dashboard open.",
+            ),
         ],
         "New Inventions & Research": [
             d(
                 "New Inventions & Research",
                 "Researchers build a faster chip",
-                "A university team built a chip that is 3 times faster than older designs.",
-            )
+                chip_text,
+                "Demo Science",
+                "demo://Faster chip",
+                "A close-up of a prototype computer chip on a test board.",
+            ),
         ],
         "Trending GitHub Repositories": [
             d(
@@ -366,7 +602,13 @@ def demo_items():
                 "demo-user/awesome-notes",
                 "A small tool to organise study notes. Main language: Python. Stars so far: 420.",
                 "GitHub",
-            )
+            ),
+            d(
+                "Trending GitHub Repositories",
+                "demo-user/tiny-compiler",
+                "A tiny compiler for learning. Main language: Rust. Stars so far: 380.",
+                "GitHub",
+            ),
         ],
         "Community Buzz (Social)": [
             d(
@@ -374,6 +616,6 @@ def demo_items():
                 "Why is my compiler slow? A long discussion",
                 "Hacker News post with 310 points and 120 comments.",
                 "Hacker News",
-            )
+            ),
         ],
     }

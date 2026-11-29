@@ -9,6 +9,7 @@ import requests
 import config
 
 USE_FAKE = False  # demo mode switches this on so no keys are needed
+DEADLINE = None  # time.time() value after which we stop asking the AI (set by main.py)
 _dead = set()  # providers whose key was rejected (do not retry them)
 _exhausted = False  # True once EVERY model has failed (circuit breaker)
 
@@ -27,9 +28,7 @@ def _post(url, headers, body):
 
 
 def call_gemini(model, system, prompt):
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {
         "x-goog-api-key": config.GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -37,7 +36,11 @@ def call_gemini(model, system, prompt):
     body = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+        },
     }
     data = _post(url, headers, body)
     try:
@@ -59,15 +62,18 @@ def call_openrouter(model, system, prompt):
     body = {
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 3000,
+        "max_tokens": 6000,
         "messages": [{"role": "user", "content": system + "\n\n" + prompt}],
     }
     data = _post(url, headers, body)
-    if data.get("error"):  # OpenRouter sometimes reports errors inside a normal 200 reply
+    if data.get(
+        "error"
+    ):  # OpenRouter sometimes reports errors inside a normal 200 reply
         err = data["error"]
         code = err.get("code") if isinstance(err, dict) else None
         raise LLMError(
-            "OpenRouter error: " + str(err)[:200], code if isinstance(code, int) else None
+            "OpenRouter error: " + str(err)[:200],
+            code if isinstance(code, int) else None,
         )
     try:
         return data["choices"][0]["message"]["content"] or ""
@@ -100,27 +106,73 @@ def chain():
 
 
 def _fake_reply(prompt):
-    ids = re.findall(r"^\[(\d+)\] TITLE: (.*)$", prompt, flags=re.M)
-    return json.dumps(
-        {
-            "stories": [
-                {
-                    "id": int(i),
-                    "headline": t.replace("DEMO: ", "")[:80],
-                    "body": "This is a demo story. The real AI writes a few simple sentences here.",
-                }
-                for i, t in ids
-            ]
-        }
+    """Demo mode: build 'AI' stories from the items themselves (no keys, no internet)."""
+    blocks = re.findall(
+        r"^\[(\d+)\] TITLE: (.*)$\n(?:    TEXT: (.*)$\n)?    FROM: .*$\n    WRITE: (.*)$",
+        prompt,
+        flags=re.M,
     )
+    stories = []
+    for i, title, text, write in blocks:
+        clean = title.replace("DEMO: ", "")
+        wants_impact = "impact 2" in write or "impact 3" in write
+        sentences = re.split(r"(?<=[.!?])\s+", text.strip()) if text else []
+        third = max(1, -(-len(sentences) // 3))  # three short paragraphs
+        paragraphs = [
+            " ".join(sentences[k : k + third]) for k in range(0, len(sentences), third)
+        ]
+        body = "This is a demo story. " + (
+            "\n\n".join(p for p in paragraphs if p)
+            or "The real AI writes the facts here."
+        )
+        number = re.search(
+            r"\$?\d[\d,.]*\s?%|\$\d[\d,.]*|\d{3,}(?:,\d{3})*", text or ""
+        )
+        stories.append(
+            {
+                "id": int(i),
+                "headline": clean[:80],
+                "deck": (
+                    "This is a demo deck that says, in one simple sentence, why the story matters."
+                    if "deck 1" in write
+                    else ""
+                ),
+                "body": body,
+                "impact": (
+                    "This is demo analysis. The real AI says what may happen next, "
+                    "who may be affected, and what a student should watch."
+                    if wants_impact
+                    else ""
+                ),
+                "entity": clean.split(" ")[0],
+                "figure": (
+                    number.group(0).strip() if number and "deck 1" in write else ""
+                ),
+                "figure_label": (
+                    "Key number from the demo story"
+                    if number and "deck 1" in write
+                    else ""
+                ),
+            }
+        )
+    return json.dumps({"stories": stories})
+
+
+def is_exhausted():
+    """True once the AI is considered down for the rest of this run."""
+    return _exhausted
 
 
 def ask_llm(system, prompt):
-    """Return the AI's text, or None if every model failed."""
+    """Return the AI's text, or None if every model failed (or the time budget is over)."""
     global _exhausted
     if USE_FAKE:
         return _fake_reply(prompt)
     if _exhausted:  # AI is down: do not waste minutes retrying for each section
+        return None
+    if DEADLINE is not None and time.time() > DEADLINE:
+        print("    AI time budget is over - the rest of today's paper uses plain text")
+        _exhausted = True
         return None
     for provider, model, fn, pause in chain():
         if provider in _dead:
@@ -169,7 +221,9 @@ def test_all():
                 headers={"x-goog-api-key": config.GEMINI_API_KEY},
                 timeout=30,
             )
-            names = [m["name"].replace("models/", "") for m in r.json().get("models", [])]
+            names = [
+                m["name"].replace("models/", "") for m in r.json().get("models", [])
+            ]
             print(
                 "  Gemini models your key can use:",
                 ", ".join(n for n in names if "flash" in n)[:600],
